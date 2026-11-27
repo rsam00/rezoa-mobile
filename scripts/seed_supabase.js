@@ -1,3 +1,4 @@
+const vm = require('vm');
 const { createClient } = require('@supabase/supabase-js');
 const fs = require('fs');
 const path = require('path');
@@ -28,7 +29,7 @@ async function seed() {
     
     // We need to clean the TS to make it valid JS if there are types, 
     // but these files are mostly pure objects.
-    const stations = eval(stationsArrayMatch[1]);
+    const stations = vm.runInNewContext(`(${stationsArrayMatch[1]})`, Object.create(null), { timeout: 2000 });
 
     const { error: sError } = await supabase
       .from('stations')
@@ -63,7 +64,8 @@ async function seed() {
     const POSTER_4VEH_URL = 'https://4veh.org/wp-content/uploads/';
     const POSTER_SWEET_URL = 'https://www.sweetfmhaiti.com/j4/images/';
     
-    const programs = eval(programsArrayMatch[1]);
+    const sandbox = Object.assign(Object.create(null), { WEEKDAYS, WEEKDAYS_AND_SATURDAY, FULL_WEEK, POSTER_4VEH_URL, POSTER_SWEET_URL });
+    const programs = vm.runInNewContext(`(${programsArrayMatch[1]})`, sandbox, { timeout: 2000 });
 
     const { error: pError } = await supabase
       .from('programs')

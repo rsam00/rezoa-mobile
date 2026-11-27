@@ -44,7 +44,11 @@ function getHaitiOffsetMinutes(): number {
       const utcH = utcDate.getUTCHours();
       const utcM = utcDate.getUTCMinutes();
       const utcTotalMinutes = utcH * 60 + utcM;
-      _cachedOffsetMinutes = haitiTotalMinutes - utcTotalMinutes;
+      let diff = haitiTotalMinutes - utcTotalMinutes;
+      // Normalize across UTC midnight wrap-around (e.g. +1140 -> -300)
+      if (diff > 720) diff -= 1440;
+      if (diff < -720) diff += 1440;
+      _cachedOffsetMinutes = diff;
     }
   } catch {
     _cachedOffsetMinutes = -300; // Haiti is UTC-5 (EST) as a safe fallback
@@ -129,7 +133,7 @@ export function calculateProgramProgress(program: Program) {
   
   const activeSch = Array.isArray(program.schedules) ? program.schedules.find(sch => {
     const safeDays = Array.isArray(sch.days) ? sch.days : [];
-    return safeDays.includes(day);
+    return safeDays.some(d => d.trim().toLowerCase() === day.toLowerCase());
   }) : undefined;
   if (!activeSch) return 0;
 

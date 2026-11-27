@@ -19,6 +19,7 @@ import { useColorScheme } from '@/hooks/useColorScheme';
 import '../utils/i18n';
 import { AuthProvider } from '../contexts/AuthContext';
 import { ContributionsProvider } from '../contexts/ContributionsContext';
+import { CustomRadioProvider } from '../contexts/CustomRadioContext';
 import { DataProvider } from '../contexts/DataContext';
 import { DrawerProvider } from '../contexts/DrawerContext';
 import { FavoritesProvider } from '../contexts/FavoritesContext';
@@ -74,25 +75,27 @@ export default function RootLayout() {
       <AuthProvider>
         <DataProvider>
           <HistoryProvider>
-            <PlayerProvider>
-              <FavoritesProvider>
-                <ContributionsProvider>
-                  <DrawerProvider>
-                    <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
-                      <View style={{ flex: 1, backgroundColor: 'black' }}>
-                        <StatusBar style="light" />
-                        <Stack>
-                          <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
-                          <Stack.Screen name="+not-found" />
-                        </Stack>
-                        <MiniPlayer />
-                        <Sidebar />
-                      </View>
-                    </ThemeProvider>
-                  </DrawerProvider>
-                </ContributionsProvider>
-              </FavoritesProvider>
-            </PlayerProvider>
+            <CustomRadioProvider>
+              <PlayerProvider>
+                <FavoritesProvider>
+                  <ContributionsProvider>
+                    <DrawerProvider>
+                      <ThemeProvider value={colorScheme === 'dark' ? DarkTheme : DefaultTheme}>
+                        <View style={{ flex: 1, backgroundColor: 'black' }}>
+                          <StatusBar style="light" />
+                          <Stack>
+                            <Stack.Screen name="(tabs)" options={{ headerShown: false }} />
+                            <Stack.Screen name="+not-found" />
+                          </Stack>
+                          <MiniPlayer />
+                          <Sidebar />
+                        </View>
+                      </ThemeProvider>
+                    </DrawerProvider>
+                  </ContributionsProvider>
+                </FavoritesProvider>
+              </PlayerProvider>
+            </CustomRadioProvider>
           </HistoryProvider>
         </DataProvider>
       </AuthProvider>

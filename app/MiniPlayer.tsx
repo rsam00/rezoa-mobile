@@ -1,94 +1,144 @@
+import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
-import { useSegments } from 'expo-router';
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ActivityIndicator, Animated, Easing, Platform, StyleSheet, Text, TouchableOpacity, View, Modal, TouchableWithoutFeedback, ScrollView, useWindowDimensions, Image } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  ActivityIndicator,
+  Animated,
+  AppState,
+  Easing,
+  Modal,
+  Platform,
+  ScrollView,
+  Share,
+  StyleSheet,
+  Text,
+  TouchableOpacity,
+  TouchableWithoutFeedback,
+  View,
+  useWindowDimensions,
+} from 'react-native';
 import TextTicker from 'react-native-text-ticker';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { LinearGradient } from 'expo-linear-gradient';
-import { BlurView } from 'expo-blur';
 import { useData } from '../contexts/DataContext';
+import { useFavorites } from '../contexts/FavoritesContext';
 import { usePlayer } from '../contexts/PlayerContext';
 import AdBanner from '../components/AdBanner';
-import { refreshZenoNowPlaying } from '../lib/streamProbe';
-
+import { refreshZenoNowPlaying } from '../lib/edgeStreamClient';
 import { calculateProgramProgress, getCurrentProgram, Program } from '../utils/timeUtils';
+
+const SLEEP_OPTIONS = [
+  { label: 'Off', minutes: null },
+  { label: '15 minutes', minutes: 15 },
+  { label: '30 minutes', minutes: 30 },
+  { label: '45 minutes', minutes: 45 },
+  { label: '60 minutes', minutes: 60 },
+];
 
 export default function MiniPlayer() {
   const insets = useSafeAreaInsets();
-  const { playerState, playStation, pause, stop, refreshNowPlayingTitle, setPreferredQuality } = usePlayer();
+  const {
+    playerState,
+    playStation,
+    switchQuality,
+    pause,
+    stop,
+    retry,
+    refreshNowPlayingTitle,
+    setSleepTimer,
+  } = usePlayer();
   const { programs } = useData();
-  const segments = useSegments();
+  const { favorites, toggleFavorite } = useFavorites();
 
   const slideAnim = useRef(new Animated.Value(200)).current;
   const scrollAnim = useRef(new Animated.Value(0)).current;
-  const [liveInfo, setLiveInfo] = useState<{ program: Program | null, progress: number }>({ program: null, progress: 0 });
+  const [liveInfo, setLiveInfo] = useState<{ program: Program | null; progress: number }>({
+    program: null,
+    progress: 0,
+  });
   const [isQualityMenuVisible, setQualityMenuVisible] = useState(false);
+  const [isSleepMenuVisible, setSleepMenuVisible] = useState(false);
   const [isFullPlayerVisible, setFullPlayerVisible] = useState(false);
+  const [appState, setAppState] = useState(AppState.currentState);
+  const [sleepRemainingMin, setSleepRemainingMin] = useState<number | null>(null);
   const { width, height } = useWindowDimensions();
   const isLandscape = width > height;
 
-  // Convenience alias for the stream probe result
   const streamInfo = playerState.streamInfo;
 
-  // ── Periodic Zeno now-playing refresh ──────────────────────────────────────
-  // For Zeno streams (88% of stations), poll the Zeno API every 30 s so the
-  // MiniPlayer subtitle updates as the DJ changes tracks.
+  // Track foreground/background state so we don't poll metadata when backgrounded
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', nextState => setAppState(nextState));
+    return () => sub.remove();
+  }, []);
+
+  // Reset modals cleanly whenever playback stops (fixes Full Player auto-reopening bug)
+  useEffect(() => {
+    if (!playerState.currentStation) {
+      setFullPlayerVisible(false);
+      setQualityMenuVisible(false);
+      setSleepMenuVisible(false);
+    }
+  }, [playerState.currentStation]);
+
+  // Update sleep timer countdown label every 15s when active
+  useEffect(() => {
+    if (!playerState.sleepTimerEndsAt) {
+      setSleepRemainingMin(null);
+      return;
+    }
+    const updateRemaining = () => {
+      const rem = Math.max(1, Math.ceil((playerState.sleepTimerEndsAt! - Date.now()) / 60000));
+      setSleepRemainingMin(rem);
+    };
+    updateRemaining();
+    const interval = setInterval(updateRemaining, 15_000);
+    return () => clearInterval(interval);
+  }, [playerState.sleepTimerEndsAt]);
+
+  // Periodic Zeno now-playing refresh — ONLY when actively playing & app is foregrounded
+  const activeUrl = playerState.activeStreamUrl || playerState.currentStation?.streamUrl;
   const updateNowPlaying = useCallback(async () => {
-    if (!playerState.currentStation?.streamUrl) return;
-    const title = await refreshZenoNowPlaying(playerState.currentStation.streamUrl);
+    if (!activeUrl) return;
+    const title = await refreshZenoNowPlaying(activeUrl);
     if (title !== null) {
       refreshNowPlayingTitle(title);
     }
-  }, [playerState.currentStation?.streamUrl, refreshNowPlayingTitle]);
+  }, [activeUrl, refreshNowPlayingTitle]);
 
   useEffect(() => {
-    if (!playerState.currentStation) return;
-    // Run once immediately after probe settles, then every 30 s
+    if (!playerState.currentStation || !playerState.isPlaying || appState !== 'active') return;
     const interval = setInterval(updateNowPlaying, 30_000);
     return () => clearInterval(interval);
-  }, [playerState.currentStation?.id, updateNowPlaying]);
+  }, [playerState.currentStation?.id, playerState.isPlaying, appState, updateNowPlaying]);
 
-  // Update live info periodically.
-  // We compute Haiti time once per tick and share it across both calls to avoid
-  // running the (now-cached) timezone lookup more than necessary.
-  // 10-second resolution is imperceptible for a slow-moving progress bar.
+  // Update live show & progress bar every 15s
   useEffect(() => {
     if (!playerState.currentStation) return;
-
     const update = () => {
       const program = getCurrentProgram(programs, playerState.currentStation!.id);
       const progress = program ? calculateProgramProgress(program) : 0;
       setLiveInfo({ program: program || null, progress });
     };
-
     update();
-    const interval = setInterval(update, 10000); // 10s — plenty for a slow progress bar
+    const interval = setInterval(update, 15_000);
     return () => clearInterval(interval);
   }, [playerState.currentStation, programs]);
 
-  // Handle entry/exit animation
+  // Entry/exit animation
   useEffect(() => {
-    if (playerState.currentStation) {
-      Animated.timing(slideAnim, {
-        toValue: 0,
-        duration: 400,
-        easing: Easing.out(Easing.back(1)),
-        useNativeDriver: true,
-      }).start();
-    } else {
-      Animated.timing(slideAnim, {
-        toValue: 200,
-        duration: 300,
-        easing: Easing.in(Easing.ease),
-        useNativeDriver: true,
-      }).start();
-    }
-  }, [playerState.currentStation]);
+    Animated.timing(slideAnim, {
+      toValue: playerState.currentStation ? 0 : 200,
+      duration: playerState.currentStation ? 350 : 250,
+      easing: playerState.currentStation ? Easing.out(Easing.back(1)) : Easing.in(Easing.ease),
+      useNativeDriver: true,
+    }).start();
+  }, [playerState.currentStation, slideAnim]);
 
-  // Vertical scrolling between Station and Show Name
+  // Vertical ticker animation between Station Name and Live Show / Track
   const lastProgramId = useRef<string | null>(null);
   useEffect(() => {
-    if (!playerState.currentStation) {
+    if (!playerState.currentStation || playerState.error) {
       scrollAnim.setValue(0);
       lastProgramId.current = null;
       return;
@@ -98,10 +148,11 @@ export default function MiniPlayer() {
     if (currentProgId === lastProgramId.current) return;
     lastProgramId.current = currentProgId;
 
-    console.log('[MiniPlayer] Starting scroll animation for:', currentProgId);
     scrollAnim.setValue(0);
+    let cancelled = false;
 
     const startAnimation = () => {
+      if (cancelled) return;
       Animated.sequence([
         Animated.delay(4000),
         Animated.timing(scrollAnim, {
@@ -117,33 +168,66 @@ export default function MiniPlayer() {
           easing: Easing.inOut(Easing.ease),
           useNativeDriver: true,
         }),
-      ]).start((result) => {
-        if (playerState.currentStation && result.finished) startAnimation();
+      ]).start(result => {
+        if (!cancelled && result.finished) startAnimation();
       });
     };
 
     startAnimation();
     return () => {
-      console.log('[MiniPlayer] Stopping animation');
+      cancelled = true;
       scrollAnim.stopAnimation();
     };
-  }, [liveInfo.program?.id, playerState.currentStation?.id]);
+  }, [liveInfo.program?.id, playerState.currentStation?.id, playerState.error, scrollAnim]);
+
+  const subtitleText = useMemo(() => {
+    const rawNowPlaying = streamInfo?.nowPlaying?.trim();
+    if (rawNowPlaying && rawNowPlaying !== '-' && rawNowPlaying !== ' - ') return rawNowPlaying;
+    if (liveInfo.program && liveInfo.program.name.trim() !== '-') return liveInfo.program.name;
+    if (liveInfo.program?.description) return liveInfo.program.description;
+    if (liveInfo.program?.host) return liveInfo.program.host;
+    return 'Live Stream';
+  }, [streamInfo?.nowPlaying, liveInfo.program]);
+
+  const streamBadgeText = useMemo(() => {
+    const parts: string[] = ['LIVE'];
+    if (streamInfo?.icyBitrate) parts.push(`${streamInfo.icyBitrate} kbps`);
+    if (streamInfo?.protocol && streamInfo.protocol !== 'UNKNOWN') parts.push(streamInfo.protocol);
+    return parts.join(' • ');
+  }, [streamInfo?.icyBitrate, streamInfo?.protocol]);
 
   if (!playerState.currentStation) return null;
 
+  const isFavorite = favorites.includes(playerState.currentStation.id);
+
   const handlePlayPause = async () => {
     if (playerState.isLoading) return;
+    if (playerState.error) {
+      await retry();
+      return;
+    }
     if (playerState.isPlaying) await pause();
     else await playStation(playerState.currentStation!);
   };
 
-  const handleSelectQuality = (qualityUrl: string | 'auto') => {
+  const handleStop = async () => {
+    setFullPlayerVisible(false);
+    await stop();
+  };
+
+  const handleSelectQuality = async (qualityUrl: string | 'auto') => {
     setQualityMenuVisible(false);
-    setPreferredQuality(qualityUrl);
-    if (playerState.isPlaying && playerState.currentStation) {
-      // Force a re-fetch of the stream with the new quality
-      const stationCopy = { ...playerState.currentStation };
-      stop().then(() => playStation(stationCopy));
+    await switchQuality(qualityUrl);
+  };
+
+  const handleShare = async () => {
+    if (!playerState.currentStation) return;
+    try {
+      await Share.share({
+        message: `Listening to ${playerState.currentStation.name} live on Rezoa Radio!`,
+      });
+    } catch {
+      // User cancelled share sheet
     }
   };
 
@@ -154,25 +238,32 @@ export default function MiniPlayer() {
   };
 
   const logoSource = playerState.currentStation?.logo
-    ? { uri: playerState.currentStation.logo.startsWith('http') ? playerState.currentStation.logo : `https:${playerState.currentStation.logo}` }
+    ? {
+        uri: playerState.currentStation.logo.startsWith('http')
+          ? playerState.currentStation.logo
+          : `https:${playerState.currentStation.logo}`,
+      }
     : require('../assets/images/app-icon-primary.png');
 
   const translateY = scrollAnim.interpolate({
     inputRange: [-1, 0],
-    outputRange: [-24, 0], // Heights for the vertical shift
+    outputRange: [-24, 0],
   });
 
-  const bottomOffset = insets.bottom + 20;
+  const bottomPadding = isLandscape ? 0 : Math.max(insets.bottom, 8);
 
   return (
     <Animated.View
       style={[
         styles.container,
-        isLandscape ? [styles.containerLandscape, { width: 200 + Math.max(0, insets.left), paddingLeft: Math.max(0, insets.left) }] : {},
+        isLandscape
+          ? [styles.containerLandscape, { width: 200 + Math.max(0, insets.left), paddingLeft: Math.max(0, insets.left) }]
+          : {},
         {
           transform: [{ translateY: slideAnim }],
-          bottom: bottomOffset,
-          height: isLandscape ? 120 : 64, // Taller in landscape to fit logo and controls
+          bottom: 0,
+          height: isLandscape ? 120 : 64 + bottomPadding,
+          paddingBottom: bottomPadding,
         },
       ]}
     >
@@ -183,79 +274,97 @@ export default function MiniPlayer() {
             activeOpacity={0.8}
             onPress={() => setFullPlayerVisible(true)}
           >
-            <Image source={logoSource} style={[styles.stationLogo, isLandscape ? styles.stationLogoLandscape : {}]} resizeMode="contain" />
+            <Image
+              source={logoSource}
+              style={[styles.stationLogo, isLandscape ? styles.stationLogoLandscape : {}]}
+              contentFit="contain"
+              cachePolicy="memory-disk"
+            />
             <View style={[styles.infoSection, isLandscape ? styles.infoSectionLandscape : {}]}>
-              <View style={styles.scrollClip}>
-                <Animated.View style={{ transform: [{ translateY }] }}>
-                  <View style={styles.textTrack}>
-                    <TextTicker
-                      style={styles.stationTitle}
-                      scrollSpeed={40}
-                      loop
-                      bounce={false}
-                      repeatSpacer={50}
-                      marqueeDelay={2000}
-                    >
-                      {playerState.currentStation.name}
-                    </TextTicker>
-                  </View>
-                  <View style={styles.textTrack}>
-                    <TextTicker
-                      style={styles.programTitle}
-                      scrollSpeed={40}
-                      loop
-                      bounce={false}
-                      repeatSpacer={50}
-                      marqueeDelay={2000}
-                    >
-                      {streamInfo?.nowPlaying
-                        ? streamInfo.nowPlaying
-                        : liveInfo.program && liveInfo.program.name.trim() !== '-'
-                          ? liveInfo.program.name
-                          : liveInfo.program?.description
-                            ? liveInfo.program.description
-                            : liveInfo.program?.host
-                              ? liveInfo.program.host
-                              : 'Live Stream'}
-                    </TextTicker>
-                  </View>
-                </Animated.View>
-              </View>
-
               {playerState.error ? (
-                <Text style={styles.error} numberOfLines={1}>
-                  {playerState.error}
-                </Text>
-              ) : null}
+                <View>
+                  <Text style={styles.stationTitleCompact} numberOfLines={1}>
+                    {playerState.currentStation.name}
+                  </Text>
+                  <Text style={styles.errorInline} numberOfLines={1}>
+                    {playerState.error}
+                  </Text>
+                </View>
+              ) : playerState.activeMix ? (
+                <View>
+                  <Text style={styles.stationTitleCompact} numberOfLines={1}>
+                    {playerState.activeMixSlot?.activeProgram?.name ||
+                      (playerState.activeMixSlot?.activeStation
+                        ? playerState.currentStation.name
+                        : playerState.activeMix.name)}
+                  </Text>
+                  <Text
+                    style={[styles.mixMiniSubtitle, { color: playerState.activeMix.accentColor || '#a78bfa' }]}
+                    numberOfLines={1}
+                  >
+                    {playerState.activeMixSlot?.activeStation
+                      ? `${playerState.activeMix.name} • ${playerState.currentStation.name}`
+                      : playerState.activeMixSlot?.nextProgram && playerState.activeMixSlot?.nextStartLabel
+                        ? `Next: ${playerState.activeMixSlot.nextProgram.name} (${playerState.activeMixSlot.nextStartLabel})`
+                        : 'Waiting for next scheduled show'}
+                  </Text>
+                </View>
+              ) : (
+                <View style={styles.scrollClip}>
+                  <Animated.View style={{ transform: [{ translateY }] }}>
+                    <View style={styles.textTrack}>
+                      <TextTicker
+                        style={styles.stationTitle}
+                        scrollSpeed={40}
+                        loop
+                        bounce={false}
+                        repeatSpacer={50}
+                        marqueeDelay={2000}
+                      >
+                        {playerState.currentStation.name}
+                      </TextTicker>
+                    </View>
+                    <View style={styles.textTrack}>
+                      <TextTicker
+                        style={styles.programTitle}
+                        scrollSpeed={40}
+                        loop
+                        bounce={false}
+                        repeatSpacer={50}
+                        marqueeDelay={2000}
+                      >
+                        {subtitleText}
+                      </TextTicker>
+                    </View>
+                  </Animated.View>
+                </View>
+              )}
             </View>
           </TouchableOpacity>
 
           <View style={[styles.controls, isLandscape ? styles.controlsLandscape : {}]}>
-            {playerState.currentStation?.streams && playerState.currentStation.streams.length > 0 ? (
+            {playerState.currentStation?.streams && playerState.currentStation.streams.length > 1 ? (
               <TouchableOpacity onPress={() => setQualityMenuVisible(true)} style={styles.qualityBtn} activeOpacity={0.7}>
-                <Text style={styles.qualityText}>
-                  {getQualityBtnLabel()}
-                </Text>
+                <Text style={styles.qualityText}>{getQualityBtnLabel()}</Text>
               </TouchableOpacity>
             ) : null}
             {playerState.isLoading ? (
               <ActivityIndicator size="small" color="#a78bfa" style={styles.loadingIndicator} />
+            ) : playerState.error ? (
+              <TouchableOpacity onPress={retry} style={styles.button} activeOpacity={0.7}>
+                <Ionicons name="refresh" size={22} color="#a78bfa" />
+              </TouchableOpacity>
             ) : (
               <TouchableOpacity onPress={handlePlayPause} style={styles.button} activeOpacity={0.7}>
-                <Ionicons
-                  name={playerState.isPlaying ? "pause" : "play"}
-                  size={24}
-                  color="#fff"
-                />
+                <Ionicons name={playerState.isPlaying ? 'pause' : 'play'} size={24} color="#fff" />
               </TouchableOpacity>
             )}
-            <TouchableOpacity onPress={() => stop()} style={styles.button} activeOpacity={0.7}>
+            <TouchableOpacity onPress={handleStop} style={styles.button} activeOpacity={0.7}>
               <Ionicons name="square" size={20} color="#fff" />
             </TouchableOpacity>
           </View>
         </View>
 
-        {/* Show Progress Bar */}
         {liveInfo.program ? (
           <View style={styles.progressContainer}>
             <View style={[styles.progressBar, { width: `${liveInfo.progress * 100}%` }]} />
@@ -264,32 +373,43 @@ export default function MiniPlayer() {
       </View>
 
       {/* Full Player Modal */}
-      <Modal 
-        visible={isFullPlayerVisible} 
-        animationType="slide" 
-        transparent={true} 
+      <Modal
+        visible={isFullPlayerVisible}
+        animationType="slide"
+        transparent={true}
         statusBarTranslucent={true}
         onRequestClose={() => setFullPlayerVisible(false)}
       >
-        <LinearGradient 
-          colors={['#2e1065', '#000000']} 
+        <LinearGradient
+          colors={['#2e1065', '#000000']}
           style={[
-            styles.fullPlayerBackground, 
-            { 
-              paddingTop: Platform.OS === 'ios' ? Math.max(insets.top, 20) : insets.top, 
+            styles.fullPlayerBackground,
+            {
+              paddingTop: Platform.OS === 'ios' ? Math.max(insets.top, 20) : insets.top,
               paddingBottom: insets.bottom,
               paddingLeft: insets.left,
-              paddingRight: insets.right
-            }
+              paddingRight: insets.right,
+            },
           ]}
         >
           <View style={styles.fullPlayerHeader}>
             <TouchableOpacity onPress={() => setFullPlayerVisible(false)} style={styles.fullPlayerCloseBtn}>
-              <View style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.3)' }]} />
-              <Ionicons name="chevron-down" size={24} color="#fff" style={{ marginTop: 2 }} />
+              <Ionicons name="chevron-down" size={24} color="#fff" />
             </TouchableOpacity>
-            <Text style={styles.fullPlayerHeaderText}>Now Playing</Text>
-            <View style={{ width: 44 }} />
+            <View style={styles.fullPlayerHeaderCenter}>
+              <Text style={styles.fullPlayerHeaderText} numberOfLines={1}>
+                {playerState.activeMix ? playerState.activeMix.name : 'Now Playing'}
+              </Text>
+              <View style={styles.streamBadge}>
+                <View style={styles.streamBadgeDot} />
+                <Text style={styles.streamBadgeText}>
+                  {playerState.activeMix ? `CUSTOM RADIO • ${streamBadgeText}` : streamBadgeText}
+                </Text>
+              </View>
+            </View>
+            <TouchableOpacity onPress={handleShare} style={styles.fullPlayerCloseBtn}>
+              <Ionicons name="share-outline" size={20} color="#fff" />
+            </TouchableOpacity>
           </View>
 
           <ScrollView contentContainerStyle={[styles.fullPlayerScroll, isLandscape && styles.fullPlayerScrollLandscape]}>
@@ -299,11 +419,16 @@ export default function MiniPlayer() {
                   <Image
                     source={
                       liveInfo.program?.poster
-                        ? { uri: liveInfo.program.poster.startsWith('http') ? liveInfo.program.poster : `https:${liveInfo.program.poster}` }
+                        ? {
+                            uri: liveInfo.program.poster.startsWith('http')
+                              ? liveInfo.program.poster
+                              : `https:${liveInfo.program.poster}`,
+                          }
                         : logoSource
                     }
                     style={[styles.fullPlayerArtwork, isLandscape ? styles.fullPlayerArtworkImageLandscape : {}]}
-                    resizeMode="contain"
+                    contentFit="contain"
+                    cachePolicy="memory-disk"
                   />
                 </View>
                 {isLandscape && (
@@ -315,22 +440,43 @@ export default function MiniPlayer() {
 
               <View style={isLandscape ? styles.fullPlayerRightColLandscape : {}}>
                 <View style={styles.fullPlayerInfo}>
-                  <TextTicker style={styles.fullPlayerStationTitle} scrollSpeed={40} loop bounce={false} repeatSpacer={50} marqueeDelay={2000}>
+                  <TextTicker
+                    style={styles.fullPlayerStationTitle}
+                    scrollSpeed={40}
+                    loop
+                    bounce={false}
+                    repeatSpacer={50}
+                    marqueeDelay={2000}
+                  >
                     {playerState.currentStation.name}
                   </TextTicker>
-                  <TextTicker style={styles.fullPlayerProgramTitle} scrollSpeed={40} loop bounce={false} repeatSpacer={50} marqueeDelay={2000}>
-                    {streamInfo?.nowPlaying
-                      ? streamInfo.nowPlaying
-                      : liveInfo.program && liveInfo.program.name.trim() !== '-'
-                        ? liveInfo.program.name
-                        : liveInfo.program?.description
-                          ? liveInfo.program.description
-                          : liveInfo.program?.host
-                            ? liveInfo.program.host
-                            : 'Live Stream'}
+                  <TextTicker
+                    style={styles.fullPlayerProgramTitle}
+                    scrollSpeed={40}
+                    loop
+                    bounce={false}
+                    repeatSpacer={50}
+                    marqueeDelay={2000}
+                  >
+                    {subtitleText}
                   </TextTicker>
+                  {playerState.activeMix && playerState.activeMixSlot?.nextProgram && playerState.activeMixSlot.nextStartLabel ? (
+                    <Text style={styles.upNextText} numberOfLines={1}>
+                      Up next: {playerState.activeMixSlot.nextProgram.name} ({playerState.activeMixSlot.nextStartLabel})
+                    </Text>
+                  ) : null}
                   {playerState.error ? (
-                    <Text style={styles.fullPlayerError} numberOfLines={2}>{playerState.error}</Text>
+                    <View style={styles.fullPlayerErrorRow}>
+                      <Text style={styles.fullPlayerError} numberOfLines={2}>
+                        {playerState.error}
+                      </Text>
+                      {!playerState.isLoading && (
+                        <TouchableOpacity onPress={retry} style={styles.retryPill}>
+                          <Ionicons name="refresh" size={14} color="#fff" />
+                          <Text style={styles.retryPillText}>Retry</Text>
+                        </TouchableOpacity>
+                      )}
+                    </View>
                   ) : null}
                 </View>
 
@@ -342,26 +488,59 @@ export default function MiniPlayer() {
                   </View>
                 ) : null}
 
+                {/* Primary Playback Controls */}
                 <View style={styles.fullPlayerControls}>
-                  {playerState.currentStation?.streams && playerState.currentStation.streams.length > 0 ? (
-                    <TouchableOpacity onPress={() => setQualityMenuVisible(true)} style={styles.fullPlayerControlBtn} activeOpacity={0.7}>
-                      <Ionicons name="options" size={32} color="#d1d5db" />
-                      <Text style={styles.fullPlayerQualityText}>{getQualityBtnLabel()}</Text>
-                    </TouchableOpacity>
-                  ) : (
-                    <View style={styles.fullPlayerControlBtn} />
-                  )}
+                  <TouchableOpacity
+                    onPress={() => toggleFavorite(playerState.currentStation!.id)}
+                    style={styles.fullPlayerControlBtn}
+                    activeOpacity={0.7}
+                  >
+                    <Ionicons
+                      name={isFavorite ? 'heart' : 'heart-outline'}
+                      size={28}
+                      color={isFavorite ? '#ef4444' : '#d1d5db'}
+                    />
+                  </TouchableOpacity>
 
                   {playerState.isLoading ? (
                     <ActivityIndicator size="large" color="#a78bfa" style={styles.fullPlayerPlayPauseBtn} />
                   ) : (
                     <TouchableOpacity onPress={handlePlayPause} style={styles.fullPlayerPlayPauseBtn} activeOpacity={0.7}>
-                      <Ionicons name={playerState.isPlaying ? "pause-circle" : "play-circle"} size={80} color="#fff" />
+                      <Ionicons
+                        name={playerState.isPlaying ? 'pause-circle' : 'play-circle'}
+                        size={80}
+                        color="#fff"
+                      />
                     </TouchableOpacity>
                   )}
 
-                  <TouchableOpacity onPress={() => stop()} style={styles.fullPlayerControlBtn} activeOpacity={0.7}>
-                    <Ionicons name="square" size={32} color="#d1d5db" />
+                  <TouchableOpacity onPress={handleStop} style={styles.fullPlayerControlBtn} activeOpacity={0.7}>
+                    <Ionicons name="square" size={26} color="#d1d5db" />
+                  </TouchableOpacity>
+                </View>
+
+                {/* Secondary Utility Row: Stream Quality + Sleep Timer */}
+                <View style={styles.utilityRow}>
+                  {playerState.currentStation?.streams && playerState.currentStation.streams.length > 1 ? (
+                    <TouchableOpacity
+                      onPress={() => setQualityMenuVisible(true)}
+                      style={styles.utilityPill}
+                      activeOpacity={0.75}
+                    >
+                      <Ionicons name="options-outline" size={16} color="#a78bfa" />
+                      <Text style={styles.utilityPillText}>Quality: {getQualityBtnLabel()}</Text>
+                    </TouchableOpacity>
+                  ) : null}
+
+                  <TouchableOpacity
+                    onPress={() => setSleepMenuVisible(true)}
+                    style={[styles.utilityPill, sleepRemainingMin !== null && styles.utilityPillActive]}
+                    activeOpacity={0.75}
+                  >
+                    <Ionicons name="moon-outline" size={16} color="#a78bfa" />
+                    <Text style={styles.utilityPillText}>
+                      {sleepRemainingMin !== null ? `Sleep: ${sleepRemainingMin}m` : 'Sleep Timer'}
+                    </Text>
                   </TouchableOpacity>
                 </View>
               </View>
@@ -377,7 +556,12 @@ export default function MiniPlayer() {
       </Modal>
 
       {/* Quality Selection Modal */}
-      <Modal visible={isQualityMenuVisible} transparent animationType="fade">
+      <Modal
+        visible={isQualityMenuVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setQualityMenuVisible(false)}
+      >
         <TouchableWithoutFeedback onPress={() => setQualityMenuVisible(false)}>
           <View style={styles.modalOverlay}>
             <TouchableWithoutFeedback onPress={() => {}}>
@@ -388,25 +572,33 @@ export default function MiniPlayer() {
                     style={[styles.modalOption, playerState.preferredQuality === 'auto' && styles.modalOptionActive]}
                     onPress={() => handleSelectQuality('auto')}
                   >
-                    <Text style={[styles.modalOptionText, playerState.preferredQuality === 'auto' && styles.modalOptionTextActive]}>
+                    <Text
+                      style={[
+                        styles.modalOptionText,
+                        playerState.preferredQuality === 'auto' && styles.modalOptionTextActive,
+                      ]}
+                    >
                       Auto (Smart Selection)
                     </Text>
                   </TouchableOpacity>
 
-                  {playerState.currentStation?.streams && [...playerState.currentStation.streams].sort((a, b) => b.bitrate - a.bitrate).map((stream, idx) => {
-                    const isActive = playerState.preferredQuality === stream.url;
-                    return (
-                      <TouchableOpacity
-                        key={idx}
-                        style={[styles.modalOption, isActive && styles.modalOptionActive]}
-                        onPress={() => handleSelectQuality(stream.url)}
-                      >
-                        <Text style={[styles.modalOptionText, isActive && styles.modalOptionTextActive]}>
-                          {stream.label} ({stream.bitrate}k {stream.format.toUpperCase()})
-                        </Text>
-                      </TouchableOpacity>
-                    );
-                  })}
+                  {playerState.currentStation?.streams &&
+                    [...playerState.currentStation.streams]
+                      .sort((a, b) => b.bitrate - a.bitrate)
+                      .map((stream, idx) => {
+                        const isActive = playerState.preferredQuality === stream.url;
+                        return (
+                          <TouchableOpacity
+                            key={`${stream.url}-${idx}`}
+                            style={[styles.modalOption, isActive && styles.modalOptionActive]}
+                            onPress={() => handleSelectQuality(stream.url)}
+                          >
+                            <Text style={[styles.modalOptionText, isActive && styles.modalOptionTextActive]}>
+                              {stream.label} ({stream.bitrate}k {stream.format.toUpperCase()})
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      })}
                 </ScrollView>
               </View>
             </TouchableWithoutFeedback>
@@ -414,6 +606,42 @@ export default function MiniPlayer() {
         </TouchableWithoutFeedback>
       </Modal>
 
+      {/* Sleep Timer Modal */}
+      <Modal
+        visible={isSleepMenuVisible}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setSleepMenuVisible(false)}
+      >
+        <TouchableWithoutFeedback onPress={() => setSleepMenuVisible(false)}>
+          <View style={styles.modalOverlay}>
+            <TouchableWithoutFeedback onPress={() => {}}>
+              <View style={styles.modalContent}>
+                <Text style={styles.modalTitle}>Sleep Timer</Text>
+                {SLEEP_OPTIONS.map(opt => {
+                  const isActive =
+                    (opt.minutes === null && !playerState.sleepTimerEndsAt) ||
+                    (opt.minutes !== null && sleepRemainingMin !== null && Math.abs(sleepRemainingMin - opt.minutes) <= 1);
+                  return (
+                    <TouchableOpacity
+                      key={opt.label}
+                      style={[styles.modalOption, isActive && styles.modalOptionActive]}
+                      onPress={() => {
+                        setSleepTimer(opt.minutes);
+                        setSleepMenuVisible(false);
+                      }}
+                    >
+                      <Text style={[styles.modalOptionText, isActive && styles.modalOptionTextActive]}>
+                        {opt.label}
+                      </Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            </TouchableWithoutFeedback>
+          </View>
+        </TouchableWithoutFeedback>
+      </Modal>
     </Animated.View>
   );
 }
@@ -423,13 +651,11 @@ const styles = StyleSheet.create({
     position: 'absolute',
     left: 0,
     right: 0,
-    // bottom is dynamic based on isInTabs
-    backgroundColor: 'rgba(0,0,0,0.7)',
+    backgroundColor: '#0e0b1a',
     overflow: 'hidden',
     zIndex: 100,
     borderTopWidth: 1,
-    borderTopColor: 'rgba(255,255,255,0.1)',
-    height: 64,
+    borderTopColor: 'rgba(255,255,255,0.12)',
     justifyContent: 'center',
   },
   containerLandscape: {
@@ -479,7 +705,6 @@ const styles = StyleSheet.create({
   },
   infoSection: {
     flex: 1,
-    height: 24,
     justifyContent: 'center',
     overflow: 'hidden',
   },
@@ -488,8 +713,8 @@ const styles = StyleSheet.create({
     width: 'auto',
   },
   stationLogo: {
-    width: 70,
-    height: 44,
+    width: 56,
+    height: 40,
     borderRadius: 6,
     marginRight: 12,
   },
@@ -510,20 +735,30 @@ const styles = StyleSheet.create({
   },
   stationTitle: {
     color: '#a78bfa',
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: 'bold',
-    letterSpacing: 0.5,
+    letterSpacing: 0.3,
+  },
+  stationTitleCompact: {
+    color: '#f4f4f5',
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  mixMiniSubtitle: {
+    fontSize: 12,
+    fontWeight: '600',
+    marginTop: 1,
   },
   programTitle: {
     color: '#fff',
-    fontSize: 16,
+    fontSize: 15,
     fontWeight: '600',
   },
-  error: {
-    color: '#ef4444',
-    fontSize: 10,
-    position: 'absolute',
-    bottom: -12,
+  errorInline: {
+    color: '#f87171',
+    fontSize: 11,
+    fontWeight: '600',
+    marginTop: 1,
   },
   controls: {
     flexDirection: 'row',
@@ -540,13 +775,6 @@ const styles = StyleSheet.create({
     marginLeft: 4,
     justifyContent: 'center',
     alignItems: 'center',
-    backgroundColor: 'transparent',
-  },
-  buttonText: {
-    fontSize: 28,
-    textAlign: 'center',
-    includeFontPadding: false,
-    color: '#fff',
   },
   loadingIndicator: {
     padding: 8,
@@ -554,11 +782,11 @@ const styles = StyleSheet.create({
   },
   progressContainer: {
     position: 'absolute',
-    top: 0, // Progress at top of the bar for Spotify look
+    top: 0,
     left: 0,
     right: 0,
     height: 2,
-    backgroundColor: 'rgba(255,255,255,0.05)',
+    backgroundColor: 'rgba(255,255,255,0.08)',
   },
   progressBar: {
     height: '100%',
@@ -566,7 +794,7 @@ const styles = StyleSheet.create({
   },
   qualityBtn: {
     paddingHorizontal: 6,
-    paddingVertical: 2,
+    paddingVertical: 3,
     marginRight: 4,
     borderRadius: 4,
     borderWidth: 1,
@@ -581,16 +809,18 @@ const styles = StyleSheet.create({
   },
   modalOverlay: {
     flex: 1,
-    backgroundColor: 'rgba(0,0,0,0.5)',
+    backgroundColor: 'rgba(0,0,0,0.6)',
     justifyContent: 'center',
     alignItems: 'center',
   },
   modalContent: {
-    width: 280,
-    backgroundColor: '#1f2937',
-    borderRadius: 12,
+    width: 290,
+    backgroundColor: '#18181b',
+    borderRadius: 14,
     padding: 16,
-    maxHeight: 400,
+    maxHeight: 420,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.1)',
   },
   modalTitle: {
     color: '#a78bfa',
@@ -613,7 +843,7 @@ const styles = StyleSheet.create({
   },
   modalOptionText: {
     color: '#d1d5db',
-    fontSize: 16,
+    fontSize: 15,
   },
   modalOptionTextActive: {
     color: '#a78bfa',
@@ -627,31 +857,55 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 16,
-    paddingVertical: 16,
+    paddingVertical: 14,
+  },
+  fullPlayerHeaderCenter: {
+    alignItems: 'center',
   },
   fullPlayerCloseBtn: {
-    width: 44,
-    height: 44,
-    borderRadius: 22,
-    overflow: 'hidden',
+    width: 42,
+    height: 42,
+    borderRadius: 21,
     justifyContent: 'center',
     alignItems: 'center',
     backgroundColor: 'rgba(0,0,0,0.3)',
     borderWidth: 1,
-    borderColor: 'rgba(255,255,255,0.1)',
+    borderColor: 'rgba(255,255,255,0.12)',
   },
   fullPlayerHeaderText: {
     color: '#fff',
-    fontSize: 16,
-    fontWeight: '600',
+    fontSize: 14,
+    fontWeight: '700',
     letterSpacing: 1,
     textTransform: 'uppercase',
+  },
+  streamBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    marginTop: 4,
+    paddingHorizontal: 8,
+    paddingVertical: 2,
+    borderRadius: 10,
+    backgroundColor: 'rgba(255,255,255,0.1)',
+  },
+  streamBadgeDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    backgroundColor: '#ef4444',
+  },
+  streamBadgeText: {
+    color: '#e4e4e7',
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.4,
   },
   fullPlayerScroll: {
     flexGrow: 1,
     paddingHorizontal: 24,
     justifyContent: 'center',
-    paddingBottom: 40,
+    paddingBottom: 24,
   },
   fullPlayerScrollLandscape: {
     paddingHorizontal: 0,
@@ -688,7 +942,7 @@ const styles = StyleSheet.create({
   fullPlayerArtworkContainer: {
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: 40,
+    marginBottom: 28,
     shadowColor: '#000',
     shadowOffset: { width: 0, height: 10 },
     shadowOpacity: 0.5,
@@ -701,7 +955,7 @@ const styles = StyleSheet.create({
   fullPlayerArtwork: {
     width: '100%',
     aspectRatio: 1,
-    maxWidth: 400,
+    maxWidth: 320,
     borderRadius: 16,
     backgroundColor: 'rgba(255,255,255,0.05)',
   },
@@ -712,34 +966,59 @@ const styles = StyleSheet.create({
   },
   fullPlayerInfo: {
     alignItems: 'center',
-    marginBottom: 32,
+    marginBottom: 24,
   },
   fullPlayerStationTitle: {
     color: '#a78bfa',
-    fontSize: 28,
+    fontSize: 26,
     fontWeight: 'bold',
-    marginBottom: 8,
+    marginBottom: 6,
     textAlign: 'center',
   },
   fullPlayerProgramTitle: {
     color: '#fff',
-    fontSize: 20,
+    fontSize: 18,
     fontWeight: '500',
-    opacity: 0.8,
+    opacity: 0.85,
     textAlign: 'center',
   },
-  fullPlayerError: {
-    color: '#ef4444',
-    fontSize: 14,
+  upNextText: {
+    color: '#a78bfa',
+    fontSize: 12,
+    fontWeight: '600',
     marginTop: 8,
     textAlign: 'center',
   },
+  fullPlayerErrorRow: {
+    marginTop: 10,
+    alignItems: 'center',
+    gap: 8,
+  },
+  fullPlayerError: {
+    color: '#f87171',
+    fontSize: 13,
+    textAlign: 'center',
+  },
+  retryPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: '#7c3aed',
+    paddingHorizontal: 14,
+    paddingVertical: 6,
+    borderRadius: 16,
+  },
+  retryPillText: {
+    color: '#fff',
+    fontSize: 12,
+    fontWeight: '700',
+  },
   fullPlayerProgressWrapper: {
-    marginBottom: 40,
+    marginBottom: 28,
     width: '100%',
   },
   fullPlayerProgressBarContainer: {
-    height: 6,
+    height: 5,
     backgroundColor: 'rgba(255,255,255,0.2)',
     borderRadius: 3,
     overflow: 'hidden',
@@ -755,21 +1034,42 @@ const styles = StyleSheet.create({
     justifyContent: 'space-evenly',
   },
   fullPlayerControlBtn: {
-    width: 60,
-    height: 60,
+    width: 56,
+    height: 56,
     justifyContent: 'center',
     alignItems: 'center',
   },
   fullPlayerPlayPauseBtn: {
-    width: 100,
-    height: 100,
+    width: 92,
+    height: 92,
     justifyContent: 'center',
     alignItems: 'center',
   },
-  fullPlayerQualityText: {
-    color: '#d1d5db',
-    fontSize: 10,
-    fontWeight: 'bold',
-    marginTop: 4,
-  }
+  utilityRow: {
+    flexDirection: 'row',
+    justifyContent: 'center',
+    flexWrap: 'wrap',
+    gap: 10,
+    marginTop: 20,
+  },
+  utilityPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    borderRadius: 20,
+    backgroundColor: 'rgba(255,255,255,0.08)',
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.12)',
+  },
+  utilityPillActive: {
+    backgroundColor: 'rgba(124, 58, 237, 0.28)',
+    borderColor: '#a78bfa',
+  },
+  utilityPillText: {
+    color: '#e4e4e7',
+    fontSize: 12,
+    fontWeight: '600',
+  },
 });

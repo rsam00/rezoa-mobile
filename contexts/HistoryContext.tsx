@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import { supabase, storage } from '../lib/supabase';
 import { useAuth } from './AuthContext';
 
@@ -16,24 +16,20 @@ export const HistoryProvider: React.FC<{ children: React.ReactNode }> = ({ child
   const [syncing, setSyncing] = useState(false);
   const { user } = useAuth();
 
-  // Handle user changes (Login/Logout)
-  useEffect(() => {
-    if (user) {
-      syncWithCloud();
-    } else {
-      // Clear memory state and load local-only on logout
-      setHistory([]);
-      loadLocal();
-    }
-  }, [user]);
-
-  const loadLocal = () => {
+  const loadLocal = useCallback(() => {
     const data = storage.getString('playbackHistory');
-    if (data) setHistory(JSON.parse(data));
-    else setHistory([]);
-  };
+    if (data) {
+      try {
+        setHistory(JSON.parse(data));
+      } catch {
+        setHistory([]);
+      }
+    } else {
+      setHistory([]);
+    }
+  }, []);
 
-  const syncWithCloud = async () => {
+  const syncWithCloud = useCallback(async () => {
     if (!user) return;
     setSyncing(true);
     try {
@@ -49,30 +45,35 @@ export const HistoryProvider: React.FC<{ children: React.ReactNode }> = ({ child
       const cloudIds = cloudHistory.map(h => h.station_id);
       const localData = storage.getString('playbackHistory');
       const localIds: string[] = localData ? JSON.parse(localData) : [];
-      
+
       const combinedIds = Array.from(new Set([...localIds, ...cloudIds])).slice(0, 15);
-      
       setHistory(combinedIds);
-      
-      // 4. IMPORTANT: Clear local history after migration
-      storage.delete('playbackHistory');
+      storage.remove('playbackHistory');
     } catch (e) {
       console.error('Error syncing history:', e);
     } finally {
       setSyncing(false);
     }
-  };
+  }, [user]);
 
-  const addToHistory = async (stationId: string) => {
-    const filtered = history.filter(id => id !== stationId);
-    const newHistory = [stationId, ...filtered].slice(0, 15);
-    
-    setHistory(newHistory);
-    
-    if (!user) {
-      // Only save to MMKV if guest
-      storage.set('playbackHistory', JSON.stringify(newHistory));
+  useEffect(() => {
+    if (user) {
+      syncWithCloud();
+    } else {
+      setHistory([]);
+      loadLocal();
     }
+  }, [user, syncWithCloud, loadLocal]);
+
+  const addToHistory = useCallback(async (stationId: string) => {
+    setHistory(prev => {
+      const filtered = prev.filter(id => id !== stationId);
+      const newHistory = [stationId, ...filtered].slice(0, 15);
+      if (!user) {
+        storage.set('playbackHistory', JSON.stringify(newHistory));
+      }
+      return newHistory;
+    });
 
     if (user) {
       try {
@@ -83,12 +84,12 @@ export const HistoryProvider: React.FC<{ children: React.ReactNode }> = ({ child
         console.error('Error adding to cloud history:', e);
       }
     }
-  };
+  }, [user]);
 
-  const clearHistory = async () => {
+  const clearHistory = useCallback(async () => {
     setHistory([]);
-    storage.delete('playbackHistory');
-    
+    storage.remove('playbackHistory');
+
     if (user) {
       try {
         await supabase
@@ -99,10 +100,15 @@ export const HistoryProvider: React.FC<{ children: React.ReactNode }> = ({ child
         console.error('Error clearing cloud history:', e);
       }
     }
-  };
+  }, [user]);
+
+  const contextValue = useMemo(
+    () => ({ history, addToHistory, clearHistory, syncing }),
+    [history, addToHistory, clearHistory, syncing]
+  );
 
   return (
-    <HistoryContext.Provider value={{ history, addToHistory, clearHistory, syncing }}>
+    <HistoryContext.Provider value={contextValue}>
       {children}
     </HistoryContext.Provider>
   );

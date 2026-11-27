@@ -31,7 +31,15 @@ yarn-error.*
 *.pem
 
 # local env files
-.env*.local
+.env
+.env.*
+!.env.example
+
+# crash / release logs
+android/release_log.txt
+crash_*.txt
+metro_log.txt
+doctor_log.txt
 
 # typescript
 *.tsbuildinfo
